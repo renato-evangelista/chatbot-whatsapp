@@ -1,0 +1,22 @@
+# Segredos e configurações locais (o modelo .env.example continua versionado)
+.env
+.env.*
+!.env.example
+
+# Banco de dados com sessões e coletas (contém dados pessoais)
+dados/
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+
+# Logs
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/

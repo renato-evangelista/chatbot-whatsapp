@@ -1,0 +1,3 @@
+# Dependências de execução mais as ferramentas para rodar os testes.
+-r requirements.txt
+pytest>=8,<10

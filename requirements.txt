@@ -1,0 +1,7 @@
+# Dependências para executar o chatbot.
+Flask>=3.1,<4
+requests>=2.32,<3
+python-dotenv>=1.0,<2
+waitress>=3.0,<4
+# Base de fusos horários usada pelo módulo zoneinfo (necessária no Windows).
+tzdata>=2025.1
