@@ -1,5 +1,6 @@
 """Testes da leitura das configurações por variáveis de ambiente."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -108,3 +109,11 @@ def test_env_example_traz_todas_as_variaveis_com_valores_validos() -> None:
     assert esperadas <= set(valores)
     configuracao = carregar_configuracao({nome: valor or "" for nome, valor in valores.items()})
     assert configuracao.mensagem_boas_vindas.count("\n") == 2
+
+
+def test_env_example_nao_traz_credenciais_com_formato_real() -> None:
+    """O modelo versionado só tem textos de exemplo, nunca credenciais no formato da Meta."""
+    valores = dotenv_values(ARQUIVO_ENV_EXEMPLO)
+    assert not (valores["WHATSAPP_TOKEN_ACESSO"] or "").startswith("EAA")
+    assert not re.fullmatch(r"[0-9a-fA-F]{32}", valores["WHATSAPP_CHAVE_SECRETA_APP"] or "")
+    assert set(valores["WHATSAPP_ID_NUMERO_TELEFONE"] or "") <= {"0"}

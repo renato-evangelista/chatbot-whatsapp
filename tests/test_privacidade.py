@@ -7,12 +7,16 @@ from flask.testing import FlaskClient
 
 from tests.apoio import (
     BSUID_FICTICIO,
+    CEP_FICTICIO,
+    CEP_FICTICIO_DIGITOS,
     CPF_FICTICIO,
     CPF_FICTICIO_DIGITOS,
     DATA_FICTICIA,
     DATA_FICTICIA_ISO,
+    ENTRADA_FICTICIA,
     MODELO_FICTICIO,
     TELEFONE_FICTICIO,
+    VALOR_FICTICIO,
     ConversaDeTeste,
     EnviadorFalso,
     falhar_ao_gravar,
@@ -34,6 +38,8 @@ DADOS_SENSIVEIS = (
     MODELO_FICTICIO,
     TELEFONE_FICTICIO,
     BSUID_FICTICIO,
+    CEP_FICTICIO,
+    CEP_FICTICIO_DIGITOS,
 )
 
 
@@ -60,7 +66,20 @@ def test_logs_do_fluxo_completo_nao_trazem_dados_pessoais(
         caplog: captura dos logs feita pelo pytest.
     """
     caplog.set_level(logging.DEBUG)
-    for texto in (PRIMEIRA_MENSAGEM, CPF_ERRADO, CPF_FICTICIO, DATA_FICTICIA, MODELO_FICTICIO):
+    for texto in (
+        PRIMEIRA_MENSAGEM,
+        "autorizo",
+        CPF_ERRADO,
+        CPF_FICTICIO,
+        DATA_FICTICIA,
+        CEP_FICTICIO,
+        MODELO_FICTICIO,
+        "usada",
+        "2021",
+        VALOR_FICTICIO,
+        ENTRADA_FICTICIA,
+        "sim",
+    ):
         conversa.enviar_texto(texto)
     assert "Coleta concluída" in caplog.text
     conferir_ausencia_de_dados(caplog.text)
@@ -83,14 +102,16 @@ def test_logs_de_falhas_nao_trazem_dados_pessoais(
         monkeypatch: utilitário do pytest para substituir funções.
     """
     caplog.set_level(logging.DEBUG)
-    conversa.enviar_texto(PRIMEIRA_MENSAGEM)
+    conversa.iniciar(PRIMEIRA_MENSAGEM)
     conversa.enviar_texto(CPF_FICTICIO)
 
     enviador.falhar = True
     postar_evento(cliente, montar_evento(item_texto(DATA_FICTICIA)))
     enviador.falhar = False
+    for texto in (CEP_FICTICIO, MODELO_FICTICIO, "usada", "2021", VALOR_FICTICIO, ENTRADA_FICTICIA):
+        conversa.enviar_texto(texto)
     monkeypatch.setattr("chatbot.atendimento.salvar_coleta", falhar_ao_gravar)
-    assert postar_evento(cliente, montar_evento(item_texto(MODELO_FICTICIO))).status_code == 500
+    assert postar_evento(cliente, montar_evento(item_texto("sim"))).status_code == 500
 
     assert "não foi enviada" in caplog.text
     assert "Falha ao processar" in caplog.text

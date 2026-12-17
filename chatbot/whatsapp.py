@@ -1,7 +1,8 @@
 """Integração com a WhatsApp Cloud API (Meta).
 
 Reúne a validação da assinatura ``X-Hub-Signature-256``, a leitura das
-mensagens recebidas pelo webhook e o envio de respostas de texto pela rota
+mensagens recebidas pelo webhook (inclusive os toques em botões e listas) e o
+envio de respostas de texto, de botões e de lista pela rota
 ``POST /<ID do número>/messages`` da Graph API.
 
 Desde 2026 a Meta identifica cada usuário também por um BSUID (*business-scoped
@@ -19,6 +20,19 @@ from typing import Any, Protocol
 
 import requests
 
+from chatbot.resposta import (
+    LIMITE_CORPO_BOTOES,
+    LIMITE_CORPO_LISTA,
+    LIMITE_DESCRICAO_LINHA,
+    LIMITE_ROTULO_LISTA,
+    LIMITE_TEXTO,
+    LIMITE_TITULO_BOTAO,
+    LIMITE_TITULO_LINHA,
+    LIMITE_TITULO_SECAO,
+    Resposta,
+    encurtar,
+)
+
 logger = logging.getLogger(__name__)
 
 URL_GRAPH_API = "https://graph.facebook.com"
@@ -29,6 +43,9 @@ TEMPO_LIMITE_SEGUNDOS = (5.0, 15.0)
 TIPOS_IGNORADOS = frozenset({"reaction", "edit", "revoke", "system"})
 """Itens de ``messages[]`` que não são uma nova mensagem do usuário: reações,
 edições, mensagens apagadas e avisos do sistema."""
+
+RESPOSTAS_INTERATIVAS = frozenset({"button_reply", "list_reply"})
+"""Valores de ``interactive.type`` para toques em botões e em linhas de lista."""
 
 
 @dataclass(frozen=True)
@@ -71,15 +88,18 @@ class MensagemRecebida:
         id_mensagem: ID único da mensagem no WhatsApp (``wamid...``), usado
             para descartar eventos reenviados.
         usuario: quem enviou a mensagem; é também o destinatário da resposta.
-        tipo: tipo da mensagem, como ``text`` ou ``image``.
-        texto: conteúdo de uma mensagem de texto; ``None`` para mídia e outros
-            tipos sem texto.
+        tipo: tipo da mensagem, como ``text``, ``interactive`` ou ``image``.
+        texto: conteúdo de uma mensagem de texto ou título da opção tocada;
+            ``None`` para mídia e outros tipos sem texto.
+        id_opcao: identificador da opção tocada (botão ou linha de lista);
+            ``None`` nas demais mensagens.
     """
 
     id_mensagem: str
     usuario: Usuario
     tipo: str
     texto: str | None
+    id_opcao: str | None = None
 
 
 class ErroEnvioWhatsApp(Exception):
@@ -93,12 +113,12 @@ class ErroEnvioWhatsApp(Exception):
 class EnviadorMensagens(Protocol):
     """Interface de quem envia as respostas; permite usar um substituto nos testes."""
 
-    def enviar_texto(self, usuario: Usuario, texto: str) -> None:
-        """Envia uma mensagem de texto ao usuário.
+    def enviar(self, usuario: Usuario, resposta: Resposta) -> None:
+        """Envia uma resposta ao usuário: texto, botões ou lista.
 
         Parâmetros:
             usuario: destinatário da mensagem.
-            texto: conteúdo da mensagem.
+            resposta: conteúdo da mensagem e opções tocáveis, se houver.
 
         Exceções:
             ErroEnvioWhatsApp: se a mensagem não puder ser enviada.
@@ -126,7 +146,7 @@ class SessaoHttp(Protocol):
 
 
 class ClienteWhatsApp:
-    """Cliente da WhatsApp Cloud API para enviar mensagens de texto."""
+    """Cliente da WhatsApp Cloud API para enviar mensagens de texto, de botões e de lista."""
 
     def __init__(
         self,
@@ -152,9 +172,6 @@ class ClienteWhatsApp:
     def enviar_texto(self, usuario: Usuario, texto: str) -> None:
         """Envia uma mensagem de texto ao usuário.
 
-        Usa o campo ``to`` com o telefone, quando a Meta o informou, ou o
-        campo ``recipient`` com o BSUID, quando o telefone foi omitido.
-
         Parâmetros:
             usuario: destinatário da mensagem.
             texto: conteúdo da mensagem (até 4.096 caracteres).
@@ -167,11 +184,48 @@ class ClienteWhatsApp:
             Faz uma requisição HTTPS à Graph API, que entrega a mensagem ao
             usuário pelo WhatsApp.
         """
+        self.enviar(usuario, Resposta(texto))
+
+    def enviar(self, usuario: Usuario, resposta: Resposta) -> None:
+        """Envia uma resposta como mensagem de texto, de botões ou de lista.
+
+        Usa o campo ``to`` com o telefone, quando a Meta o informou, ou o
+        campo ``recipient`` com o BSUID, quando o telefone foi omitido. Textos
+        acima dos limites da Meta são encurtados, para que a mensagem não
+        seja recusada. O texto ``antes`` da resposta, se houver, vai numa
+        mensagem de texto própria, enviada primeiro.
+
+        Parâmetros:
+            usuario: destinatário da mensagem.
+            resposta: conteúdo da mensagem e opções tocáveis, se houver.
+
+        Exceções:
+            ErroEnvioWhatsApp: se a Graph API recusar a mensagem ou não puder
+                ser alcançada.
+
+        Efeitos colaterais:
+            Faz uma ou duas requisições HTTPS à Graph API, que entrega as
+            mensagens ao usuário pelo WhatsApp.
+        """
+        if resposta.antes:
+            self._postar(usuario, montar_conteudo(Resposta(resposta.antes)))
+        self._postar(usuario, montar_conteudo(resposta))
+
+    def _postar(self, usuario: Usuario, conteudo: dict[str, Any]) -> None:
+        """Envia uma mensagem já convertida para o formato da Cloud API.
+
+        Parâmetros:
+            usuario: destinatário da mensagem.
+            conteudo: campos ``type`` e de conteúdo (veja ``montar_conteudo``).
+
+        Exceções:
+            ErroEnvioWhatsApp: se a Graph API recusar a mensagem ou não puder
+                ser alcançada.
+        """
         corpo: dict[str, Any] = {
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
-            "type": "text",
-            "text": {"preview_url": False, "body": texto},
+            **conteudo,
         }
         if usuario.telefone:
             corpo["to"] = usuario.telefone
@@ -190,6 +244,66 @@ class ClienteWhatsApp:
             ) from erro
         if not resposta.ok:
             raise ErroEnvioWhatsApp(_descrever_erro_da_api(resposta))
+
+
+def montar_conteudo(resposta: Resposta) -> dict[str, Any]:
+    """Converte uma resposta nos campos ``type`` e de conteúdo da Cloud API.
+
+    Parâmetros:
+        resposta: texto e, se houver, botões ou linhas de lista.
+
+    Retorna:
+        ``{"type": "text", "text": ...}`` para respostas sem opções, ou
+        ``{"type": "interactive", "interactive": ...}`` com ``type`` igual a
+        ``button`` ou ``list``. Todos os textos respeitam os limites da Meta.
+    """
+    if resposta.botoes:
+        return {
+            "type": "interactive",
+            "interactive": {
+                "type": "button",
+                "body": {"text": encurtar(resposta.texto, LIMITE_CORPO_BOTOES)},
+                "action": {
+                    "buttons": [
+                        {
+                            "type": "reply",
+                            "reply": {
+                                "id": opcao.id,
+                                "title": encurtar(opcao.titulo, LIMITE_TITULO_BOTAO),
+                            },
+                        }
+                        for opcao in resposta.botoes
+                    ]
+                },
+            },
+        }
+    if resposta.lista:
+        linhas = []
+        for opcao in resposta.lista:
+            linha = {"id": opcao.id, "title": encurtar(opcao.titulo, LIMITE_TITULO_LINHA)}
+            if opcao.descricao:
+                linha["description"] = encurtar(opcao.descricao, LIMITE_DESCRICAO_LINHA)
+            linhas.append(linha)
+        return {
+            "type": "interactive",
+            "interactive": {
+                "type": "list",
+                "body": {"text": encurtar(resposta.texto, LIMITE_CORPO_LISTA)},
+                "action": {
+                    "button": encurtar(resposta.rotulo_lista, LIMITE_ROTULO_LISTA),
+                    "sections": [
+                        {
+                            "title": encurtar(resposta.titulo_secao, LIMITE_TITULO_SECAO),
+                            "rows": linhas,
+                        }
+                    ],
+                },
+            },
+        }
+    return {
+        "type": "text",
+        "text": {"preview_url": False, "body": encurtar(resposta.texto, LIMITE_TEXTO)},
+    }
 
 
 def assinatura_valida(corpo: bytes, cabecalho: str | None, chave_secreta_app: str) -> bool:
@@ -261,6 +375,11 @@ def extrair_mensagens(payload: object, id_numero_telefone: str) -> list[Mensagem
 def _converter_mensagem(item: object) -> MensagemRecebida | None:
     """Converte um item de ``messages[]`` do payload em ``MensagemRecebida``.
 
+    Toques em botões (``button_reply``) e em linhas de lista (``list_reply``)
+    chegam com ``type`` igual a ``interactive``; deles vêm o título da opção,
+    usado como texto, e o identificador da opção. Os demais tipos sem texto
+    (mídia, localização etc.) chegam com ``texto`` igual a ``None``.
+
     Parâmetros:
         item: elemento da lista ``messages`` do webhook.
 
@@ -280,10 +399,19 @@ def _converter_mensagem(item: object) -> MensagemRecebida | None:
         logger.debug("Mensagem %s do tipo %s ignorada.", id_mensagem, tipo)
         return None
     texto = None
+    id_opcao = None
     if tipo == "text":
         corpo = _como_dict(dados.get("text")).get("body")
         texto = corpo if isinstance(corpo, str) else ""
-    return MensagemRecebida(id_mensagem, Usuario(id_usuario, telefone), tipo, texto)
+    elif tipo == "interactive":
+        interativo = _como_dict(dados.get("interactive"))
+        subtipo = interativo.get("type")
+        if subtipo in RESPOSTAS_INTERATIVAS:
+            escolha = _como_dict(interativo.get(subtipo))
+            id_opcao = _texto_ou_nada(escolha.get("id"))
+            titulo = escolha.get("title")
+            texto = titulo if isinstance(titulo, str) else ""
+    return MensagemRecebida(id_mensagem, Usuario(id_usuario, telefone), tipo, texto, id_opcao)
 
 
 def _descrever_erro_da_api(resposta: requests.Response) -> str:

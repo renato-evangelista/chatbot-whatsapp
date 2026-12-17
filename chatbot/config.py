@@ -23,10 +23,11 @@ HOST_PADRAO = "127.0.0.1"
 PORTA_PADRAO = 8000
 NIVEL_LOG_PADRAO = "INFO"
 MENSAGEM_BOAS_VINDAS_PADRAO = (
-    "Olá! Este é o atendimento virtual de cadastro de motocicletas. "
-    "Vou pedir seu CPF, sua data de nascimento e o modelo da sua motocicleta "
-    "para fazer o seu cadastro, e os dados serão usados somente para essa "
-    "finalidade. Se quiser interromper, envie CANCELAR a qualquer momento."
+    "Olá! Este é o atendimento virtual de financiamento de motos. "
+    "Vou pedir seu CPF, sua data de nascimento e os dados da moto que você quer "
+    "financiar, para simular o financiamento com a instituição financeira parceira. "
+    "Os dados serão usados somente para essa finalidade. Se quiser interromper, "
+    "envie CANCELAR a qualquer momento."
 )
 
 

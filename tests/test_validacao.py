@@ -8,6 +8,11 @@ from chatbot import mensagens
 from chatbot.validacao import (
     ErroValidacao,
     calcular_digitos_verificadores,
+    extrair_ano,
+    extrair_condicao,
+    interpretar_condicao,
+    interpretar_confirmacao,
+    validar_ano_modelo,
     validar_cpf,
     validar_data_nascimento,
     validar_modelo,
@@ -205,3 +210,117 @@ def test_modelo_em_branco_e_rejeitado(entrada: str) -> None:
     with pytest.raises(ErroValidacao) as erro:
         validar_modelo(entrada)
     assert erro.value.orientacao == mensagens.ERRO_MODELO_VAZIO
+
+
+@pytest.mark.parametrize(("entrada", "esperado"), [("2021", 2021), (" 1950 ", 1950), ("2027", 2027)])
+def test_ano_do_modelo_valido(entrada: str, esperado: int) -> None:
+    """Aceita anos de 1950 até o ano seguinte ao atual (modelo do próximo ano).
+
+    Parâmetros:
+        entrada: ano digitado.
+        esperado: ano reconhecido.
+    """
+    assert validar_ano_modelo(entrada, HOJE) == esperado
+
+
+@pytest.mark.parametrize(
+    ("entrada", "orientacao"),
+    [
+        ("21", mensagens.ERRO_ANO_FORMATO),
+        ("2021/2022", mensagens.ERRO_ANO_FORMATO),
+        ("２０２１", mensagens.ERRO_ANO_FORMATO),
+        ("1949", mensagens.ERRO_ANO_FORA_DO_INTERVALO.format(minimo=1950, maximo=2027)),
+        ("2028", mensagens.ERRO_ANO_FORA_DO_INTERVALO.format(minimo=1950, maximo=2027)),
+    ],
+)
+def test_ano_do_modelo_invalido(entrada: str, orientacao: str) -> None:
+    """Exige quatro dígitos e um ano dentro do intervalo.
+
+    Parâmetros:
+        entrada: ano inválido.
+        orientacao: orientação esperada.
+    """
+    with pytest.raises(ErroValidacao) as erro:
+        validar_ano_modelo(entrada, HOJE)
+    assert erro.value.orientacao == orientacao
+
+
+@pytest.mark.parametrize(
+    ("texto", "esperado"),
+    [
+        ("CG 160 Titan 2024", 2024),
+        ("titan 2023/2024", 2024),
+        ("biz 125 ano 2019 usada", 2019),
+        ("CG 160 Titan 2030", None),
+        ("R 1250 GS", None),
+        ("CB 1000R", None),
+        ("titan", None),
+    ],
+)
+def test_ano_escrito_junto_com_o_modelo(texto: str, esperado: int | None) -> None:
+    """Encontra o ano do modelo na descrição livre; em "2023/2024" vale o último.
+
+    Parâmetros:
+        texto: descrição da moto.
+        esperado: ano encontrado, ou ``None``.
+    """
+    assert extrair_ano(texto, HOJE) == esperado
+
+
+@pytest.mark.parametrize(
+    ("texto", "esperado"),
+    [
+        ("0km", True),
+        ("0 KM", True),
+        ("zero", True),
+        ("Moto nova", True),
+        ("OKM", True),
+        ("usada", False),
+        ("Usado", False),
+        ("seminova", False),
+        ("semi nova", False),
+        ("nova ou usada", None),
+        ("titan 160", None),
+    ],
+)
+def test_condicao_da_moto(texto: str, esperado: bool | None) -> None:
+    """Reconhece 0 km e usada; "seminova" é usada, e textos ambíguos não decidem.
+
+    Parâmetros:
+        texto: resposta ou descrição.
+        esperado: ``True`` (0 km), ``False`` (usada) ou ``None``.
+    """
+    assert extrair_condicao(texto) is esperado
+
+
+def test_condicao_nao_reconhecida_explica_como_responder() -> None:
+    """Sem indicar a condição, a resposta recebe a orientação dos botões."""
+    with pytest.raises(ErroValidacao) as erro:
+        interpretar_condicao("talvez")
+    assert erro.value.orientacao == mensagens.ERRO_CONDICAO
+
+
+@pytest.mark.parametrize(
+    ("texto", "esperado"),
+    [("Sim, está certo", True), ("ok", True), ("CERTO", True), ("não", False), ("Corrigir", False)],
+)
+def test_confirmacao_do_resumo(texto: str, esperado: bool) -> None:
+    """A primeira palavra decide entre confirmar e corrigir.
+
+    Parâmetros:
+        texto: resposta ao resumo.
+        esperado: ``True`` para confirmar, ``False`` para corrigir.
+    """
+    assert interpretar_confirmacao(texto) is esperado
+
+
+@pytest.mark.parametrize("texto", ["talvez", "", "   "])
+def test_confirmacao_ambigua_e_recusada(texto: str) -> None:
+    """Respostas que não são sim nem não recebem a orientação dos botões.
+
+    Parâmetros:
+        texto: resposta ambígua.
+    """
+    with pytest.raises(ErroValidacao) as erro:
+        interpretar_confirmacao(texto)
+    assert erro.value.orientacao == mensagens.ERRO_CONFIRMACAO

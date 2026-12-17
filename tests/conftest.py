@@ -15,6 +15,7 @@ from tests.apoio import (  # noqa: E402
     ConversaDeTeste,
     EnviadorFalso,
     ambiente_de_teste,
+    preparar_catalogo,
     relogio_fixo,
 )
 
@@ -23,13 +24,21 @@ from tests.apoio import (  # noqa: E402
 def configuracao(tmp_path: Path) -> Configuracao:
     """Configuração com credenciais fictícias e banco em uma pasta temporária.
 
+    O banco já vem criado e com o catálogo de motos de teste
+    (``tests.apoio.MODELOS_FICTICIOS``).
+
     Parâmetros:
         tmp_path: pasta temporária exclusiva do teste, criada pelo pytest.
 
     Retorna:
         A configuração de teste.
+
+    Efeitos colaterais:
+        Cria o banco de teste na pasta temporária.
     """
-    return carregar_configuracao(ambiente_de_teste(tmp_path / "dados" / "chatbot.sqlite3"))
+    configuracao = carregar_configuracao(ambiente_de_teste(tmp_path / "dados" / "chatbot.sqlite3"))
+    preparar_catalogo(configuracao.caminho_banco)
+    return configuracao
 
 
 @pytest.fixture

@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 import requests
 
+from chatbot.resposta import Opcao, Resposta, encurtar
 from chatbot.whatsapp import (
     ClienteWhatsApp,
     ErroEnvioWhatsApp,
@@ -21,6 +22,7 @@ from tests.apoio import (
     TELEFONE_FICTICIO,
     TOKEN_ACESSO_TESTE,
     assinar,
+    item_interativo,
     item_sem_texto,
     item_texto,
     montar_evento,
@@ -128,6 +130,33 @@ def test_extrai_midia_sem_texto() -> None:
     assert (mensagem.tipo, mensagem.texto) == ("image", None)
 
 
+@pytest.mark.parametrize("tipo_resposta", ["list_reply", "button_reply"])
+def test_extrai_toque_em_lista_ou_botao(tipo_resposta: str) -> None:
+    """O título da opção vira o texto, e o identificador da opção acompanha a mensagem.
+
+    Parâmetros:
+        tipo_resposta: ``list_reply`` ou ``button_reply``.
+    """
+    item = item_interativo("modelo:80:11667", "CG 160 TITAN", tipo_resposta, id_mensagem="wamid.TOQUE")
+    assert extrair_mensagens(montar_evento(item), ID_NUMERO_TESTE) == [
+        MensagemRecebida(
+            "wamid.TOQUE",
+            Usuario(BSUID_FICTICIO, TELEFONE_FICTICIO),
+            "interactive",
+            "CG 160 TITAN",
+            "modelo:80:11667",
+        )
+    ]
+
+
+def test_interativo_de_outro_tipo_fica_sem_texto() -> None:
+    """Respostas interativas que não são toques em botões ou listas são tratadas como mídia."""
+    item = item_interativo("x", "y")
+    item["interactive"] = {"type": "nfm_reply", "nfm_reply": {"response_json": "{}"}}
+    [mensagem] = extrair_mensagens(montar_evento(item), ID_NUMERO_TESTE)
+    assert (mensagem.texto, mensagem.id_opcao) == (None, None)
+
+
 def test_texto_sem_corpo_vira_texto_vazio() -> None:
     """Um item de texto sem ``text.body`` é tratado como resposta vazia."""
     item = item_texto("Oi")
@@ -208,6 +237,118 @@ def test_envio_sem_telefone_usa_o_campo_recipient() -> None:
     corpo = sessao.chamadas[0][1]["json"]
     assert corpo["recipient"] == BSUID_FICTICIO
     assert "to" not in corpo
+
+
+def test_envio_de_botoes_segue_o_formato_da_cloud_api() -> None:
+    """Botões de resposta vão como mensagem interativa do tipo ``button``."""
+    cliente, sessao = criar_cliente(criar_resposta(200, {"messages": [{"id": "wamid.ENVIADA"}]}))
+    resposta = Resposta(
+        "A moto é 0 km ou usada?", botoes=(Opcao("condicao:0km", "0 km"), Opcao("condicao:usada", "Usada"))
+    )
+    cliente.enviar(Usuario(BSUID_FICTICIO, TELEFONE_FICTICIO), resposta)
+
+    assert sessao.chamadas[0][1]["json"] == {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": TELEFONE_FICTICIO,
+        "type": "interactive",
+        "interactive": {
+            "type": "button",
+            "body": {"text": "A moto é 0 km ou usada?"},
+            "action": {
+                "buttons": [
+                    {"type": "reply", "reply": {"id": "condicao:0km", "title": "0 km"}},
+                    {"type": "reply", "reply": {"id": "condicao:usada", "title": "Usada"}},
+                ]
+            },
+        },
+    }
+
+
+def test_envio_de_lista_segue_o_formato_da_cloud_api() -> None:
+    """Listas vão como mensagem interativa do tipo ``list``, com uma seção; sem telefone, usa o BSUID."""
+    cliente, sessao = criar_cliente(criar_resposta(200, {"messages": [{"id": "wamid.ENVIADA"}]}))
+    resposta = Resposta(
+        "Qual é a versão da CG 160?",
+        lista=(Opcao("modelo:80:1", "CG 160 START"), Opcao("nenhum", "Nenhum destes", "Outro modelo")),
+        rotulo_lista="Ver versões",
+        titulo_secao="Versões",
+    )
+    cliente.enviar(Usuario(BSUID_FICTICIO, None), resposta)
+
+    corpo = sessao.chamadas[0][1]["json"]
+    assert corpo["recipient"] == BSUID_FICTICIO
+    assert "to" not in corpo
+    assert corpo["type"] == "interactive"
+    assert corpo["interactive"] == {
+        "type": "list",
+        "body": {"text": "Qual é a versão da CG 160?"},
+        "action": {
+            "button": "Ver versões",
+            "sections": [
+                {
+                    "title": "Versões",
+                    "rows": [
+                        {"id": "modelo:80:1", "title": "CG 160 START"},
+                        {"id": "nenhum", "title": "Nenhum destes", "description": "Outro modelo"},
+                    ],
+                }
+            ],
+        },
+    }
+
+
+def test_textos_acima_dos_limites_da_meta_sao_encurtados() -> None:
+    """Títulos, descrições e corpo longos são cortados com reticências, em vez de recusados."""
+    cliente, sessao = criar_cliente(criar_resposta(200, {"messages": [{"id": "wamid.ENVIADA"}]}))
+    cliente.enviar(
+        Usuario(BSUID_FICTICIO, TELEFONE_FICTICIO),
+        Resposta("x" * 2000, botoes=(Opcao("a", "Um título de botão comprido demais"),)),
+    )
+    cliente.enviar(
+        Usuario(BSUID_FICTICIO, TELEFONE_FICTICIO),
+        Resposta("Escolha", lista=(Opcao("b", "T" * 30, "D" * 80),), rotulo_lista="R" * 25),
+    )
+    botoes = sessao.chamadas[0][1]["json"]["interactive"]
+    assert len(botoes["body"]["text"]) == 1024
+    assert botoes["action"]["buttons"][0]["reply"]["title"] == "Um título de botão…"
+    lista = sessao.chamadas[1][1]["json"]["interactive"]
+    linha = lista["action"]["sections"][0]["rows"][0]
+    assert (len(linha["title"]), len(linha["description"]), len(lista["action"]["button"])) == (
+        24,
+        72,
+        20,
+    )
+
+
+def test_texto_antes_vai_numa_mensagem_propria() -> None:
+    """As boas-vindas vão primeiro, como texto, sem ocupar o limite do corpo dos botões."""
+    cliente, sessao = criar_cliente(criar_resposta(200, {"messages": [{"id": "wamid.ENVIADA"}]}))
+    cliente.enviar(
+        Usuario(BSUID_FICTICIO, TELEFONE_FICTICIO),
+        Resposta("Você autoriza?", botoes=(Opcao("autorizacao:sim", "Autorizo"),), antes="Olá!"),
+    )
+    primeira, segunda = (chamada[1]["json"] for chamada in sessao.chamadas)
+    assert (primeira["type"], primeira["text"]["body"]) == ("text", "Olá!")
+    assert (segunda["type"], segunda["interactive"]["body"]["text"]) == ("interactive", "Você autoriza?")
+
+
+def test_resposta_recusa_opcoes_alem_do_limite() -> None:
+    """Mais de três botões, mais de dez linhas ou botões e lista juntos são erros de programação."""
+    opcao = Opcao("a", "A")
+    with pytest.raises(ValueError):
+        Resposta("x", botoes=(opcao,) * 4)
+    with pytest.raises(ValueError):
+        Resposta("x", lista=(opcao,) * 11)
+    with pytest.raises(ValueError):
+        Resposta("x", botoes=(opcao,), lista=(opcao,))
+
+
+def test_encurtar_respeita_o_limite_contando_as_reticencias() -> None:
+    """O texto cortado tem no máximo o limite, já com as reticências."""
+    assert encurtar("abcdef", 6) == "abcdef"
+    assert encurtar("abcdefg", 6) == "abcde…"
+    assert encurtar("abc  defg", 6) == "abc…"
 
 
 def test_erro_da_api_vira_excecao_sem_o_texto_enviado() -> None:

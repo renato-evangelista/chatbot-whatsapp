@@ -6,13 +6,15 @@ from flask.testing import FlaskClient
 from chatbot import mensagens
 from chatbot.config import Configuracao
 from tests.apoio import (
-    BOAS_VINDAS_COM_PERGUNTA,
     BSUID_FICTICIO,
     CPF_FICTICIO,
     CPF_FICTICIO_DIGITOS,
     DATA_FICTICIA,
     DATA_FICTICIA_ISO,
+    ENTRADA_FICTICIA,
     MODELO_FICTICIO,
+    PRIMEIRA_PERGUNTA,
+    VALOR_FICTICIO,
     ConversaDeTeste,
     EnviadorFalso,
     etapa_atual,
@@ -25,10 +27,21 @@ from tests.apoio import (
 )
 
 
+def ate_a_confirmacao(conversa: ConversaDeTeste) -> None:
+    """Responde todas as perguntas até o resumo, que fica esperando a confirmação.
+
+    Parâmetros:
+        conversa: usuário fictício conversando pelo webhook.
+    """
+    conversa.ate_o_modelo()
+    for texto in (MODELO_FICTICIO, "usada", "2021", VALOR_FICTICIO, ENTRADA_FICTICIA):
+        conversa.enviar_texto(texto)
+
+
 def test_reenvio_do_mesmo_evento_nao_avanca_a_etapa_de_novo(
     cliente: FlaskClient, enviador: EnviadorFalso, configuracao: Configuracao
 ) -> None:
-    """Sem deduplicação, a data reenviada seria aceita como modelo e concluiria a coleta.
+    """Sem deduplicação, a data reenviada seria tratada como o CEP.
 
     Parâmetros:
         cliente: cliente HTTP de testes.
@@ -36,14 +49,14 @@ def test_reenvio_do_mesmo_evento_nao_avanca_a_etapa_de_novo(
         configuracao: configuração de teste, com o caminho do banco.
     """
     conversa = ConversaDeTeste(cliente, enviador)
-    conversa.enviar_texto("Oi")
+    conversa.iniciar()
     conversa.enviar_texto(CPF_FICTICIO)
     evento = montar_evento(item_texto(DATA_FICTICIA, id_mensagem="wamid.REENVIO.DATA"))
     for _ in range(3):
         assert postar_evento(cliente, evento).status_code == 200
 
-    assert enviador.textos.count(mensagens.PERGUNTA_MODELO) == 1
-    assert etapa_atual(configuracao.caminho_banco) == "modelo"
+    assert enviador.textos.count(mensagens.PERGUNTA_CEP) == 1
+    assert etapa_atual(configuracao.caminho_banco) == "cep"
     assert ler_coletas(configuracao.caminho_banco) == []
 
 
@@ -58,10 +71,8 @@ def test_reenvio_do_evento_final_nao_duplica_a_coleta(
         configuracao: configuração de teste, com o caminho do banco.
     """
     conversa = ConversaDeTeste(cliente, enviador)
-    conversa.enviar_texto("Oi")
-    conversa.enviar_texto(CPF_FICTICIO)
-    conversa.enviar_texto(DATA_FICTICIA)
-    evento = montar_evento(item_texto(MODELO_FICTICIO, id_mensagem="wamid.REENVIO.MODELO"))
+    ate_a_confirmacao(conversa)
+    evento = montar_evento(item_texto("sim", id_mensagem="wamid.REENVIO.CONFIRMACAO"))
     assert postar_evento(cliente, evento).status_code == 200
     assert postar_evento(cliente, evento).status_code == 200
 
@@ -81,7 +92,7 @@ def test_mensagem_repetida_no_mesmo_evento_e_tratada_uma_vez(
     """
     item = item_texto("Oi", id_mensagem="wamid.REPETIDA")
     assert postar_evento(cliente, montar_evento(item, item)).status_code == 200
-    assert enviador.textos == [BOAS_VINDAS_COM_PERGUNTA]
+    assert enviador.textos == [PRIMEIRA_PERGUNTA]
 
 
 def test_falha_ao_gravar_a_coleta_desfaz_a_conclusao(
@@ -102,10 +113,8 @@ def test_falha_ao_gravar_a_coleta_desfaz_a_conclusao(
         monkeypatch: utilitário do pytest para substituir funções.
     """
     conversa = ConversaDeTeste(cliente, enviador)
-    conversa.enviar_texto("Oi")
-    conversa.enviar_texto(CPF_FICTICIO)
-    conversa.enviar_texto(DATA_FICTICIA)
-    evento = montar_evento(item_texto(MODELO_FICTICIO, id_mensagem="wamid.FALHA.MODELO"))
+    ate_a_confirmacao(conversa)
+    evento = montar_evento(item_texto("sim", id_mensagem="wamid.FALHA.CONFIRMACAO"))
     respostas_antes = len(enviador.enviadas)
 
     monkeypatch.setattr("chatbot.atendimento.salvar_coleta", falhar_ao_gravar)
@@ -114,10 +123,11 @@ def test_falha_ao_gravar_a_coleta_desfaz_a_conclusao(
     sessao = ler_sessao(configuracao.caminho_banco, BSUID_FICTICIO)
     assert sessao is not None
     assert (sessao["etapa"], sessao["cpf"], sessao["data_nascimento"]) == (
-        "modelo",
+        "confirmacao",
         CPF_FICTICIO_DIGITOS,
         DATA_FICTICIA_ISO,
     )
+    assert sessao["moto"] is not None
     assert ler_coletas(configuracao.caminho_banco) == []
 
     monkeypatch.undo()
@@ -138,7 +148,7 @@ def test_falha_no_envio_mantem_o_estado_gravado(
         configuracao: configuração de teste, com o caminho do banco.
     """
     conversa = ConversaDeTeste(cliente, enviador)
-    conversa.enviar_texto("Oi")
+    conversa.iniciar()
     enviador.falhar = True
     assert postar_evento(cliente, montar_evento(item_texto(CPF_FICTICIO))).status_code == 200
     assert etapa_atual(configuracao.caminho_banco) == "data_nascimento"

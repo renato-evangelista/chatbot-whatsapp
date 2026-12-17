@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+AUTOMACAO_FINANCIAMENTO_PAN.md
 
 # Banco de dados com sessões e coletas (contém dados pessoais)
 dados/

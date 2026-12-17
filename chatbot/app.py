@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from flask import Flask, Response, request
 
 from chatbot.armazenamento import conectar, inicializar_banco
-from chatbot.atendimento import atender_mensagem
+from chatbot.atendimento import FonteCatalogo, atender_mensagem
 from chatbot.config import Configuracao
 from chatbot.whatsapp import (
     ClienteWhatsApp,
@@ -57,9 +57,11 @@ def criar_app(
         sqlite3.Error: se o banco não puder ser inicializado.
 
     Efeitos colaterais:
-        Cria o arquivo e as tabelas do banco de dados, se ainda não existirem.
+        Cria o arquivo e as tabelas do banco de dados, se ainda não existirem,
+        e migra bancos de versões anteriores.
     """
     inicializar_banco(configuracao.caminho_banco)
+    fonte_catalogo = FonteCatalogo()
     cliente: EnviadorMensagens = (
         enviador
         if enviador is not None
@@ -131,7 +133,9 @@ def criar_app(
             return Response(status=200)
         with closing(conectar(configuracao.caminho_banco)) as conexao:
             tratadas = [
-                atender_mensagem(conexao, mensagem, configuracao, cliente, relogio)
+                atender_mensagem(
+                    conexao, mensagem, configuracao, cliente, relogio, fonte_catalogo
+                )
                 for mensagem in mensagens
             ]
         if not all(tratadas):

@@ -2,6 +2,8 @@
 
 Nenhum dado desta suíte pertence a pessoas reais: o telefone usa o DDD 00, que
 não existe, e os CPFs são números de exemplo com dígitos verificadores válidos.
+O catálogo de teste usa nomes de modelos no formato da tabela FIPE, que não
+são dados pessoais.
 """
 
 import hashlib
@@ -18,6 +20,10 @@ from flask.testing import FlaskClient
 from werkzeug.test import TestResponse
 
 from chatbot import mensagens
+from chatbot.armazenamento import conectar, inicializar_banco, salvar_catalogo, transacao
+from chatbot.catalogo import ModeloMoto
+from chatbot.conversa import ID_AUTORIZO
+from chatbot.resposta import Resposta
 from chatbot.whatsapp import ErroEnvioWhatsApp, Usuario
 
 CHAVE_SECRETA_TESTE = "chave-secreta-ficticia"
@@ -27,8 +33,9 @@ ID_NUMERO_TESTE = "100000000000001"
 TELEFONE_FICTICIO = "5500900000001"
 BSUID_FICTICIO = "BR.0000000000000000001"
 MENSAGEM_BOAS_VINDAS_TESTE = "Olá! Este é um atendimento de teste, que coleta dados fictícios."
-BOAS_VINDAS_COM_PERGUNTA = f"{MENSAGEM_BOAS_VINDAS_TESTE}\n\n{mensagens.PERGUNTA_CPF}"
-"""Primeira resposta esperada: boas-vindas configuradas seguidas da pergunta do CPF."""
+PRIMEIRA_PERGUNTA = mensagens.PERGUNTA_AUTORIZACAO
+"""Texto da primeira resposta: o pedido de autorização da consulta de crédito
+(as boas-vindas vão antes, numa mensagem própria)."""
 
 CPF_FICTICIO = "123.456.789-09"
 CPF_FICTICIO_DIGITOS = "12345678909"
@@ -37,6 +44,41 @@ CPF_COM_ZEROS_DIGITOS = "00000000191"
 DATA_FICTICIA = "07/03/1990"
 DATA_FICTICIA_ISO = "1990-03-07"
 MODELO_FICTICIO = "Yamaha Fazer 250"
+"""Descrição que corresponde a um único modelo do catálogo de teste."""
+MODELO_FICTICIO_FIPE = "FZ25 250 FAZER FLEX"
+CONDICAO_FICTICIA = "usada"
+ANO_FICTICIO = "2021"
+CEP_FICTICIO = "01310-100"
+CEP_FICTICIO_DIGITOS = "01310100"
+CELULAR_FICTICIO = "(11) 90000-0001"
+CELULAR_FICTICIO_DIGITOS = "11900000001"
+VALOR_FICTICIO = "18.500"
+VALOR_FICTICIO_CENTAVOS = 1_850_000
+ENTRADA_FICTICIA = "3.000"
+ENTRADA_FICTICIA_CENTAVOS = 300_000
+
+MODELOS_FICTICIOS = (
+    ModeloMoto("80", "HONDA", "7525", "CG 160 START"),
+    ModeloMoto("80", "HONDA", "8071", "CG 160 FAN Flex"),
+    ModeloMoto("80", "HONDA", "11667", "CG 160 TITAN"),
+    ModeloMoto("80", "HONDA", "8976", "CG 160 TITAN S Flex"),
+    ModeloMoto("80", "HONDA", "10840", "CG 160 CARGO Flex"),
+    ModeloMoto("80", "HONDA", "8602", "CG 160 TITAN 25TH ANNIVERSARY"),
+    ModeloMoto("80", "HONDA", "11203", "NXR 160 BROS FLEX"),
+    ModeloMoto("80", "HONDA", "10149", "PCX 160"),
+    ModeloMoto("80", "HONDA", "5515", "BIZ 125 EX/ 125 EX FLEX"),
+    ModeloMoto("80", "HONDA", "11201", "BIZ 125 KS/ 125 KS FLEX"),
+    ModeloMoto("80", "HONDA", "11090", "POP 110i ES"),
+    ModeloMoto("80", "HONDA", "2794", "CG 150 TITAN-ES"),
+    ModeloMoto("80", "HONDA", "2788", "CG 125 TITAN"),
+    ModeloMoto("101", "YAMAHA", "9011", "FZ25 250 FAZER FLEX"),
+    ModeloMoto("101", "YAMAHA", "9300", "NMAX 160"),
+    ModeloMoto("203", "HAOJUE", "9500", "DK 160"),
+    ModeloMoto("203", "HAOJUE", "9501", "NK 160"),
+    ModeloMoto("64", "BAJAJ", "10950", "DOMINAR NS160"),
+)
+"""Catálogo de teste. Com ele, "160" tem 12 candidatos de 7 famílias, "cg 160"
+tem 6 versões e ``MODELO_FICTICIO`` tem um único candidato."""
 
 MOMENTO_FIXO = datetime(2026, 11, 19, 15, 0, tzinfo=timezone.utc)
 """Instante fixo dos testes: 19/11/2026, ao meio-dia em São Paulo."""
@@ -70,6 +112,23 @@ def relogio_fixo() -> datetime:
     return MOMENTO_FIXO
 
 
+def preparar_catalogo(
+    caminho_banco: Path, modelos: tuple[ModeloMoto, ...] = MODELOS_FICTICIOS
+) -> None:
+    """Cria o banco de teste e grava nele o catálogo de motos.
+
+    Parâmetros:
+        caminho_banco: arquivo SQLite do teste.
+        modelos: modelos a gravar.
+
+    Efeitos colaterais:
+        Cria o banco, se necessário, e grava a tabela ``catalogo_motos``.
+    """
+    inicializar_banco(caminho_banco)
+    with closing(conectar(caminho_banco)) as conexao, transacao(conexao):
+        salvar_catalogo(conexao, modelos, MOMENTO_FIXO)
+
+
 def novo_id_mensagem() -> str:
     """Gera um ID de mensagem único, no estilo dos IDs do WhatsApp.
 
@@ -98,6 +157,33 @@ def item_texto(
     """
     item = _item_base("text", id_mensagem, telefone, id_usuario)
     item["text"] = {"body": texto}
+    return item
+
+
+def item_interativo(
+    id_opcao: str,
+    titulo: str,
+    tipo_resposta: str = "list_reply",
+    id_mensagem: str | None = None,
+    telefone: str | None = TELEFONE_FICTICIO,
+    id_usuario: str | None = BSUID_FICTICIO,
+) -> dict[str, Any]:
+    """Monta um item de ``messages[]`` de toque num botão ou numa linha de lista.
+
+    Parâmetros:
+        id_opcao: identificador da opção tocada.
+        titulo: título da opção tocada.
+        tipo_resposta: ``list_reply`` (lista) ou ``button_reply`` (botão).
+        id_mensagem: ID da mensagem; se omitido, um ID novo é gerado.
+        telefone: valor do campo ``from``; ``None`` omite o campo.
+        id_usuario: valor do campo ``from_user_id`` (BSUID); ``None`` omite o campo.
+
+    Retorna:
+        O item da lista ``messages``, no formato enviado pela Meta.
+    """
+    item = _item_base("interactive", id_mensagem, telefone, id_usuario)
+    item["context"] = {"from": "15550000000", "id": "wamid.PERGUNTA"}
+    item["interactive"] = {"type": tipo_resposta, tipo_resposta: {"id": id_opcao, "title": titulo}}
     return item
 
 
@@ -225,15 +311,15 @@ class EnviadorFalso:
 
     def __init__(self) -> None:
         """Começa sem respostas guardadas e com o envio funcionando."""
-        self.enviadas: list[tuple[Usuario, str]] = []
+        self.enviadas: list[tuple[Usuario, Resposta]] = []
         self.falhar = False
 
-    def enviar_texto(self, usuario: Usuario, texto: str) -> None:
+    def enviar(self, usuario: Usuario, resposta: Resposta) -> None:
         """Guarda a resposta em vez de enviá-la.
 
         Parâmetros:
             usuario: destinatário da resposta.
-            texto: conteúdo da resposta.
+            resposta: conteúdo da resposta, com as opções, se houver.
 
         Exceções:
             ErroEnvioWhatsApp: quando ``falhar`` é verdadeiro, para simular uma
@@ -244,7 +330,7 @@ class EnviadorFalso:
         """
         if self.falhar:
             raise ErroEnvioWhatsApp("HTTP 503 (falha simulada)")
-        self.enviadas.append((usuario, texto))
+        self.enviadas.append((usuario, resposta))
 
     @property
     def textos(self) -> list[str]:
@@ -253,7 +339,7 @@ class EnviadorFalso:
         Retorna:
             Lista com o texto de cada resposta.
         """
-        return [texto for _, texto in self.enviadas]
+        return [resposta.texto for _, resposta in self.enviadas]
 
 
 class ConversaDeTeste:
@@ -282,6 +368,7 @@ class ConversaDeTeste:
         self.enviador = enviador
         self.telefone = telefone
         self.id_usuario = id_usuario
+        self.ultima_resposta: Resposta | None = None
 
     def enviar_texto(self, texto: str) -> str:
         """Envia uma mensagem de texto e devolve a resposta do chatbot.
@@ -290,9 +377,35 @@ class ConversaDeTeste:
             texto: conteúdo da mensagem.
 
         Retorna:
-            O texto da resposta enviada pelo chatbot.
+            O texto da resposta enviada pelo chatbot; a resposta completa, com
+            as opções, fica em ``ultima_resposta``.
         """
         return self._enviar(item_texto(texto, telefone=self.telefone, id_usuario=self.id_usuario))
+
+    def tocar(self, id_opcao: str, titulo: str | None = None) -> str:
+        """Toca numa opção (botão ou linha de lista) e devolve a resposta do chatbot.
+
+        O tipo do toque segue a última resposta: botão, se ela tinha botões;
+        lista, nos demais casos.
+
+        Parâmetros:
+            id_opcao: identificador da opção.
+            titulo: título enviado no toque; se omitido, usa o título da opção
+                na última resposta (ou o próprio identificador).
+
+        Retorna:
+            O texto da resposta enviada pelo chatbot.
+        """
+        anterior = self.ultima_resposta
+        opcoes = (anterior.botoes + anterior.lista) if anterior is not None else ()
+        if titulo is None:
+            titulo = next((opcao.titulo for opcao in opcoes if opcao.id == id_opcao), id_opcao)
+        tipo = "button_reply" if anterior is not None and anterior.botoes else "list_reply"
+        return self._enviar(
+            item_interativo(
+                id_opcao, titulo, tipo, telefone=self.telefone, id_usuario=self.id_usuario
+            )
+        )
 
     def enviar_sem_texto(self, tipo: str = "image") -> str:
         """Envia uma mensagem de mídia (ou outro tipo sem texto) e devolve a resposta.
@@ -305,28 +418,86 @@ class ConversaDeTeste:
         """
         return self._enviar(item_sem_texto(tipo, telefone=self.telefone, id_usuario=self.id_usuario))
 
+    def iniciar(self, primeira_mensagem: str = "Oi") -> str:
+        """Abre a coleta e autoriza a consulta de crédito tocando em "Autorizo".
+
+        Parâmetros:
+            primeira_mensagem: mensagem que abre a coleta, como ``Oi`` ou ``INICIAR``.
+
+        Retorna:
+            O texto da resposta ao toque, que deve ser a pergunta do CPF.
+        """
+        self.enviar_texto(primeira_mensagem)
+        return self.tocar(ID_AUTORIZO)
+
+    def ate_o_modelo(
+        self,
+        cpf: str = CPF_FICTICIO,
+        data_nascimento: str = DATA_FICTICIA,
+        cep: str = CEP_FICTICIO,
+        primeira_mensagem: str = "Oi",
+    ) -> str:
+        """Responde da abertura até a pergunta do modelo da moto.
+
+        Quando o usuário não tem telefone no evento (só BSUID), responde também
+        a pergunta do celular.
+
+        Parâmetros:
+            cpf: resposta da etapa do CPF.
+            data_nascimento: resposta da etapa da data de nascimento.
+            cep: resposta da etapa do CEP.
+            primeira_mensagem: mensagem que abre a coleta.
+
+        Retorna:
+            O texto da última resposta, que deve ser a pergunta do modelo.
+        """
+        self.iniciar(primeira_mensagem)
+        self.enviar_texto(cpf)
+        self.enviar_texto(data_nascimento)
+        resposta = self.enviar_texto(cep)
+        if self.telefone is None:
+            resposta = self.enviar_texto(CELULAR_FICTICIO)
+        return resposta
+
     def percorrer_coleta(
         self,
         primeira_mensagem: str = "Oi",
         cpf: str = CPF_FICTICIO,
         data_nascimento: str = DATA_FICTICIA,
         modelo: str = MODELO_FICTICIO,
+        condicao: str = CONDICAO_FICTICIA,
+        ano: str = ANO_FICTICIO,
+        confirmacao: str = "sim",
+        valor: str = VALOR_FICTICIO,
+        entrada: str = ENTRADA_FICTICIA,
+        cep: str = CEP_FICTICIO,
     ) -> list[str]:
-        """Envia, em sequência, a mensagem inicial e as três respostas da coleta.
+        """Envia, em sequência, a mensagem inicial e todas as respostas da coleta.
+
+        O modelo informado deve ter um único candidato no catálogo, para que
+        o chatbot passe direto à pergunta da condição. A autorização é dada
+        por escrito ("autorizo").
 
         Parâmetros:
             primeira_mensagem: mensagem que abre a coleta, como ``Oi`` ou ``INICIAR``.
             cpf: resposta da etapa do CPF.
             data_nascimento: resposta da etapa da data de nascimento.
             modelo: resposta da etapa do modelo.
+            condicao: resposta da pergunta "0 km ou usada".
+            ano: resposta da etapa do ano do modelo.
+            confirmacao: resposta ao resumo dos dados da moto.
+            valor: resposta da etapa do valor da moto.
+            entrada: resposta da etapa da entrada.
+            cep: resposta da etapa do CEP.
 
         Retorna:
-            As quatro respostas do chatbot, na ordem.
+            As respostas do chatbot, na ordem (11 quando há telefone no evento).
         """
-        return [
-            self.enviar_texto(texto)
-            for texto in (primeira_mensagem, cpf, data_nascimento, modelo)
-        ]
+        textos = [primeira_mensagem, "autorizo", cpf, data_nascimento, cep]
+        if self.telefone is None:
+            textos.append(CELULAR_FICTICIO)
+        textos += [modelo, condicao, ano, valor, entrada, confirmacao]
+        return [self.enviar_texto(texto) for texto in textos]
 
     def _enviar(self, item: dict[str, Any]) -> str:
         """Posta o evento e confere que o chatbot enviou exatamente uma resposta.
@@ -342,14 +513,16 @@ class ConversaDeTeste:
                 respostas for diferente de um.
 
         Efeitos colaterais:
-            Posta o evento no webhook (veja ``postar_evento``).
+            Posta o evento no webhook (veja ``postar_evento``) e guarda a
+            resposta em ``ultima_resposta``.
         """
         antes = len(self.enviador.enviadas)
         resposta = postar_evento(self.cliente, montar_evento(item))
         assert resposta.status_code == 200, resposta.get_data(as_text=True)
         novas = self.enviador.enviadas[antes:]
         assert len(novas) == 1, f"esperada 1 resposta, foram enviadas {len(novas)}"
-        return novas[0][1]
+        self.ultima_resposta = novas[0][1]
+        return self.ultima_resposta.texto
 
 
 def ler_sessao(caminho_banco: Path, remetente: str) -> dict[str, Any] | None:
@@ -412,3 +585,107 @@ def falhar_ao_gravar(*args: object, **kwargs: object) -> NoReturn:
         sqlite3.OperationalError: sempre.
     """
     raise sqlite3.OperationalError("falha simulada")
+
+
+class ApiPanFalsa:
+    """Substitui o cliente da API do PAN com respostas prontas e guarda as chamadas.
+
+    Por padrão, o cliente é pré-aprovado sem exigir dados extras, o catálogo
+    tem a Honda CG 160 com duas versões e a simulação devolve duas condições.
+    """
+
+    def __init__(self) -> None:
+        """Prepara as respostas padrão."""
+        from chatbot.pan import OpcaoFinanciamento, PreAnalise, ResultadoSimulacaoPan, VersaoPan
+
+        self.farol = PreAnalise(
+            2,
+            "Pré-Aprovado",
+            "Até R$ 12.373,00. Parcela até R$ 1.050,00. Prazo até 48x e zero de entrada.",
+            {"CPF": True, "Data de Nascimento": False, "DDD/Celular": True, "Renda (mês)": False},
+        )
+        self.lista_marcas = ["HONDA", "YAMAHA"]
+        self.lista_modelos = {"HONDA": ["CG 160", "NXR 160 BROS"], "YAMAHA": ["FAZER 250"]}
+        self.lista_versoes = [
+            VersaoPan("053081018", "TITAN S FLEXONE", 1_590_000),
+            VersaoPan("053081020", "FAN FLEXONE", 1_450_000),
+        ]
+        self.resultado = ResultadoSimulacaoPan(
+            "639cb668e782e60008484e6e",
+            (
+                OpcaoFinanciamento(24, 89_158, 300_000, 1.63, 3.83),
+                OpcaoFinanciamento(48, 52_299, 300_000, 1.61, 2.81),
+            ),
+        )
+        self.erro: Exception | None = None
+        self.chamadas: list[tuple[str, object]] = []
+
+    def _registrar(self, nome: str, argumento: object) -> None:
+        """Guarda a chamada e lança o erro configurado, se houver.
+
+        Parâmetros:
+            nome: serviço chamado.
+            argumento: principal argumento da chamada.
+        """
+        self.chamadas.append((nome, argumento))
+        if self.erro is not None:
+            raise self.erro
+
+    def preanalise(self, cpf: str) -> Any:
+        """Devolve o farol configurado.
+
+        Parâmetros:
+            cpf: CPF consultado.
+
+        Retorna:
+            O farol.
+        """
+        self._registrar("preanalise", cpf)
+        return self.farol
+
+    def marcas(self) -> list[str]:
+        """Devolve as marcas configuradas.
+
+        Retorna:
+            As marcas.
+        """
+        self._registrar("marcas", None)
+        return self.lista_marcas
+
+    def modelos(self, marca: str) -> list[str]:
+        """Devolve os modelos da marca.
+
+        Parâmetros:
+            marca: marca consultada.
+
+        Retorna:
+            Os modelos.
+        """
+        self._registrar("modelos", marca)
+        return self.lista_modelos.get(marca, [])
+
+    def versoes(self, marca: str, modelo: str, ano_modelo: int) -> list[Any]:
+        """Devolve as versões configuradas.
+
+        Parâmetros:
+            marca: marca consultada.
+            modelo: modelo consultado.
+            ano_modelo: ano consultado.
+
+        Retorna:
+            As versões.
+        """
+        self._registrar("versoes", (marca, modelo, ano_modelo))
+        return self.lista_versoes
+
+    def simular(self, pedido: Any) -> Any:
+        """Devolve o resultado configurado.
+
+        Parâmetros:
+            pedido: pedido de simulação.
+
+        Retorna:
+            O resultado.
+        """
+        self._registrar("simular", pedido)
+        return self.resultado
